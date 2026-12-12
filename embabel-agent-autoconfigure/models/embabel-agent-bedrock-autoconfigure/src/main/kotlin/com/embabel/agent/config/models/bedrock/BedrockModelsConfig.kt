@@ -187,12 +187,12 @@ class BedrockModelsConfig(
             provider = PROVIDER,
             optionsConverter = BedrockOptionsConverter,
             knowledgeCutoffDate = modelDef.knowledgeCutoffDate,
-            pricingModel = modelDef.pricingModel?.let {
-                PerTokenPricingModel(
-                    usdPer1mInputTokens = it.usdPer1mInputTokens,
-                    usdPer1mOutputTokens = it.usdPer1mOutputTokens,
-                )
-            }
+            pricingModel = modelDef.pricingModel?.let { pricing ->
+                if (modelDef.modelId.contains("anthropic.claude-")) pricing.withAnthropicCacheRateDefaults() else pricing
+            },
+            // Converse's inputTokens excludes cacheReadInputTokens and cacheWriteInputTokens, but since
+            // Spring AI 2.0.3 BedrockProxyChatModel adds both into promptTokens, on calls and streams alike.
+            promptTokensExcludeCache = false,
         )
     }
 

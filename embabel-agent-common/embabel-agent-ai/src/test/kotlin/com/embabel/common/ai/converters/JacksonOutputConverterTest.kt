@@ -15,6 +15,9 @@
  */
 package com.embabel.common.ai.converters
 
+import com.fasterxml.jackson.annotation.JsonProperty
+import com.fasterxml.jackson.annotation.JsonSubTypes
+import com.fasterxml.jackson.annotation.JsonTypeInfo
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.cfg.DateTimeFeature
 import tools.jackson.databind.json.JsonMapper
@@ -23,6 +26,7 @@ import tools.jackson.module.kotlin.kotlinModule
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
@@ -89,17 +93,69 @@ class JacksonOutputConverterTest {
         val optional: String?,
     )
 
+    enum class TicketPriority { HIGH, LOW }
+
+    data class KotlinTicket(
+        val title: String,
+        val priority: TicketPriority?,
+    )
+
+    data class KotlinSharedNullableChildren(
+        val first: KotlinRequiredChild?,
+        val second: KotlinRequiredChild?,
+    )
+
+    data class KotlinCategory(
+        val name: String,
+        val parent: KotlinCategory?,
+    )
+
+    data class KotlinCatalog(
+        val root: KotlinCategory,
+    )
+
+    data class KotlinRenamedProperties(
+        @field:JsonProperty("full_name") val fullName: String,
+        @field:JsonProperty("nick_name") val nickName: String?,
+    )
+
+    data class KotlinPlan(
+        val steps: List<String>,
+        val retries: Int? = 3,
+    )
+
+    data class KotlinNullableChildParent(
+        val requiredName: String,
+        val optionalChild: KotlinRequiredChild?,
+    )
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "kind")
+    @JsonSubTypes(
+        JsonSubTypes.Type(value = Circle::class, name = "circle"),
+        JsonSubTypes.Type(value = Square::class, name = "square"),
+    )
+    sealed interface Shape
+
+    data class Circle(@field:JsonProperty(required = true) val radius: Double) : Shape
+
+    data class Square(@field:JsonProperty(required = true) val side: Double) : Shape
+
+    data class Drawing(
+        val title: String,
+        val shape: Shape,
+    )
+
     @Nested
     inner class SchemaNormalizationTests {
 
         @Test
-        fun `marks Kotlin non-null properties as required`() {
+        fun `marks Kotlin non-null and nullable properties as required`() {
             val converter = JacksonOutputConverter(KotlinRequiredParent::class.java, objectMapper)
             val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
 
-            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("child", "title")
-            assertThat(schema.path("properties").path("optional").requiredFieldNames()).isEmpty()
-            assertThat(schema.path("properties").path("child").requiredFieldNames()).containsExactlyInAnyOrder("name")
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("child", "title", "optional")
+            assertThat(schema.path("properties").path("child").requiredFieldNames())
+                .containsExactlyInAnyOrder("name", "note")
         }
 
         @Test
@@ -130,6 +186,92 @@ class JacksonOutputConverterTest {
         }
 
         @Test
+        fun `renders a Kotlin nullable child as a required nullable object`() {
+            val converter = JacksonOutputConverter(KotlinNullableChildParent::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("requiredName", "optionalChild")
+            val optionalChild = schema.path("properties").path("optionalChild")
+            assertThat(optionalChild.path("type").stringItems()).containsExactlyInAnyOrder("object", "null")
+            assertThat(optionalChild.requiredFieldNames()).containsExactlyInAnyOrder("name", "note")
+        }
+
+        @Test
+        fun `marks a Kotlin nullable enum as required with a null branch`() {
+            val converter = JacksonOutputConverter(KotlinTicket::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("title", "priority")
+            assertThat(schema.path("properties").path("priority").path("anyOf").values().map { it.path("type").asString() })
+                .containsExactlyInAnyOrder("null", "string")
+        }
+
+        @Test
+        fun `marks properties that share a nullable Kotlin child type as required`() {
+            val converter = JacksonOutputConverter(KotlinSharedNullableChildren::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("first", "second")
+            assertThat(schema.path("properties").path("first").requiredFieldNamesOrRefResolved(schema))
+                .containsExactlyInAnyOrder("name", "note")
+        }
+
+        @Test
+        fun `normalizes a Kotlin type that refers to itself through a nullable property`() {
+            val converter = JacksonOutputConverter(KotlinCatalog::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.path("properties").path("root").requiredFieldNamesOrRefResolved(schema))
+                .containsExactlyInAnyOrder("name", "parent")
+        }
+
+        @Test
+        fun `marks renamed Kotlin non-null and nullable properties as required`() {
+            val converter = JacksonOutputConverter(KotlinRenamedProperties::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("full_name", "nick_name")
+        }
+
+        @Test
+        fun `leaves a Kotlin nullable property with a default value optional and non-null typed`() {
+            // A required nullable property makes a native model answer null, which Jackson binds over the default.
+            val converter = JacksonOutputConverter(KotlinPlan::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNames()).containsExactly("steps")
+            assertThat(schema.path("properties").path("retries").path("type").asString()).isEqualTo("integer")
+        }
+
+        @Test
+        fun `keeps subtype-only required fields of a polymorphic property`() {
+            val converter = JacksonOutputConverter(Drawing::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            assertThat(schema.requiredFieldNamesOfObjectsDeclaring("radius")).singleElement().matches { "radius" in it }
+            assertThat(schema.requiredFieldNamesOfObjectsDeclaring("side")).singleElement().matches { "side" in it }
+        }
+
+        @Test
+        fun `normalizes required fields inside Java Optional child — Java path`() {
+            @Suppress("UNCHECKED_CAST")
+            val javaClass = Class.forName(
+                "com.embabel.common.ai.converters.JavaStructuredOutputFixtures\$ParentWithOptionalChild"
+            ) as Class<Any>
+            val converter = JacksonOutputConverter(javaClass, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            // optionalChild is Optional<Child> — not marked @JsonProperty(required) → not in outer required
+            assertThat(schema.requiredFieldNames()).containsExactlyInAnyOrder("requiredName")
+
+            // Optional<Child> produces a nullable union schema; after unwrapping Optional in
+            // resolveJavaSchemaPropertyMetadata, normalizeRequiredFields recurses into Child
+            // and marks count (primitive) as required
+            val optionalChildSchema = schema.path("properties").path("optionalChild")
+            assertThat(optionalChildSchema.requiredFieldNames()).containsExactlyInAnyOrder("count")
+        }
+
+        @Test
         fun `marks Java primitives and annotations as required while leaving plain references optional`() {
             val javaType = Class.forName("com.embabel.common.ai.converters.JavaStructuredOutputFixtures\$Parent")
                 as Class<Any>
@@ -140,8 +282,14 @@ class JacksonOutputConverterTest {
                 "primitiveCount",
                 "explicitRequired",
                 "validatedRequired",
+                "optionalNickname",
             )
             assertThat(schema.path("properties").path("optionalText").requiredFieldNames()).isEmpty()
+            // Optional<String> with @JsonProperty(required=true) must produce ["string","null"] union type
+            val nicknameType = schema.path("properties").path("optionalNickname").path("type")
+            assertThat(nicknameType.isArray).isTrue()
+            val nicknameTypes = (0 until nicknameType.size()).map { nicknameType.get(it).asText() }
+            assertThat(nicknameTypes).contains("string", "null")
             assertThat(schema.path("properties").path("child").requiredFieldNamesOrRefResolved(schema))
                 .containsExactlyInAnyOrder("count")
         }
@@ -559,6 +707,36 @@ World"""
                 converter.convert("{ this is completely malformed JSON")
             }
         }
+
+        @Test
+        fun `convertOrNull returns the object for valid JSON`() {
+            val converter = JacksonOutputConverter(SimpleObject::class.java, objectMapper)
+            assertEquals(SimpleObject("x", 1), converter.convertOrNull("""{"name": "x", "value": 1}"""))
+        }
+
+        @Test
+        fun `convertOrNull applies the same quote repair as convert`() {
+            val converter = JacksonOutputConverter(SimpleObject::class.java, objectMapper)
+            assertEquals(SimpleObject("x", 1), converter.convertOrNull("""{"name": \"x\", "value": 1}"""))
+        }
+
+        @Test
+        fun `convertOrNull returns null instead of throwing on malformed JSON`() {
+            val converter = JacksonOutputConverter(SimpleObject::class.java, objectMapper)
+            assertNull(converter.convertOrNull("""{"name": }"""))
+        }
+
+        @Test
+        fun `convertOrNull returns null for JSON of a different shape`() {
+            val converter = JacksonOutputConverter(SimpleObject::class.java, objectMapper)
+            assertNull(converter.convertOrNull("""{"other": 1}"""))
+        }
+
+        @Test
+        fun `convertOrNull returns null for a JSON null`() {
+            val converter = JacksonOutputConverter(SimpleObject::class.java, objectMapper)
+            assertNull(converter.convertOrNull("null"))
+        }
     }
 
     @Nested
@@ -672,6 +850,188 @@ World"""
             assertEquals("User's preference", result?.propositions?.get(0)?.text)
         }
     }
+
+    // --- fixtures for @EnumAsOneOf tests ---
+
+    @EnumAsOneOf
+    enum class Priority {
+        @com.fasterxml.jackson.annotation.JsonPropertyDescription("Needs same-day response") URGENT,
+        @com.fasterxml.jackson.annotation.JsonPropertyDescription("Standard turnaround")    NORMAL,
+        OTHER,  // deliberately un-annotated
+    }
+
+    // Enum with @JsonValue — wire value comes from method, not .name()
+    @EnumAsOneOf
+    enum class WireValuePriority(private val wire: String) {
+        @com.fasterxml.jackson.annotation.JsonPropertyDescription("Needs same-day response")
+        URGENT("urgent-wire"),
+        @com.fasterxml.jackson.annotation.JsonPropertyDescription("Standard turnaround")
+        NORMAL("normal-wire"),
+        OTHER("other-wire");
+
+        @com.fasterxml.jackson.annotation.JsonValue
+        fun toWire(): String = wire
+    }
+
+    // Plain enum — no @EnumAsOneOf, no @JsonPropertyDescription
+    enum class BareEnum { A, B, C }
+
+    // @EnumAsOneOf present but no @JsonPropertyDescription on any constant
+    @EnumAsOneOf
+    enum class NoDescriptions { A, B, C }
+
+    data class PriorityHolder(val priority: Priority)
+    data class WireValuePriorityHolder(val priority: WireValuePriority)
+    data class BareEnumHolder(val value: BareEnum)
+    data class NoDescriptionsHolder(val value: NoDescriptions)
+    // Enum nested inside a collection — the shape from issue #2028
+    data class ListPriorityHolder(val priorities: List<Priority>)
+    // Enum nested inside a record inside a List — Nathan's exact real-world shape:
+    //   record ColumnMappingMatcherLlmResult(List<LlmProposedMapping> mappings)
+    //   record KnownLlmProposedMapping(AvailableScheduleField scheduleField)
+    data class Mapping(val priority: Priority)
+    data class DeepHolder(val mappings: List<Mapping>)
+
+    @Nested
+    inner class EnumAsOneOfTests {
+
+        @Test
+        fun `bare enum without @EnumAsOneOf stays as enum array`() {
+            val converter = JacksonOutputConverter(BareEnumHolder::class.java, objectMapper)
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val valueNode = schema.path("properties").path("value")
+            assertThat(valueNode.has("enum")).isTrue()
+            assertThat(valueNode.has("oneOf")).isFalse()
+        }
+
+        @Test
+        fun `@EnumAsOneOf emits oneOf with type string and per-constant descriptions`() {
+            // Simulate what ChatClientLlmOperations.buildFilteringConverter does when @EnumAsOneOf is detected
+            val converter = object : JacksonOutputConverter<PriorityHolder>(PriorityHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val priorityNode = schema.path("properties").path("priority")
+
+            assertThat(priorityNode.has("oneOf")).isTrue()
+            assertThat(priorityNode.has("enum")).isFalse()
+            // type:string is required so provider schema bridges (e.g. Gemini) can interpret the node
+            assertThat(priorityNode.path("type").asText()).isEqualTo("string")
+
+            val oneOf = priorityNode.path("oneOf")
+            assertThat(oneOf.isArray).isTrue()
+            assertThat(oneOf.size()).isEqualTo(3)
+
+            val urgent = oneOf.first { it.path("const").asText() == Priority.URGENT.name }
+            assertThat(urgent.path("description").asText()).isEqualTo("Needs same-day response")
+
+            val normal = oneOf.first { it.path("const").asText() == Priority.NORMAL.name }
+            assertThat(normal.path("description").asText()).isEqualTo("Standard turnaround")
+
+            // un-annotated constant has const but no description key
+            val other = oneOf.first { it.path("const").asText() == Priority.OTHER.name }
+            assertThat(other.has("description")).isFalse()
+        }
+
+        @Test
+        fun `@EnumAsOneOf with @JsonValue uses wire value as const`() {
+            val converter = object : JacksonOutputConverter<WireValuePriorityHolder>(WireValuePriorityHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val priorityNode = schema.path("properties").path("priority")
+
+            assertThat(priorityNode.has("oneOf")).isTrue()
+            assertThat(priorityNode.path("type").asText()).isEqualTo("string")
+
+            val oneOf = priorityNode.path("oneOf")
+            // @JsonValue takes precedence — const values are wire strings from toWire(), not .name()
+            val urgent = oneOf.first { it.path("const").asText() == "urgent-wire" }
+            assertThat(urgent.path("description").asText()).isEqualTo("Needs same-day response")
+
+            val other = oneOf.first { it.path("const").asText() == "other-wire" }
+            assertThat(other.has("description")).isFalse()
+        }
+
+        @Test
+        fun `enum without @EnumAsOneOf is not affected by EnumConstantDescriptionProvider`() {
+            // BareEnum has no @EnumAsOneOf and no @JsonPropertyDescription — provider returns null,
+            // victools falls back to default bare enum array regardless of the extension being installed.
+            val converter = object : JacksonOutputConverter<BareEnumHolder>(BareEnumHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val valueNode = schema.path("properties").path("value")
+            assertThat(valueNode.has("enum")).isTrue()
+            assertThat(valueNode.has("oneOf")).isFalse()
+        }
+
+        @Test
+        fun `enum with @EnumAsOneOf but no @JsonPropertyDescription on any constant is not affected`() {
+            // @EnumAsOneOf is present but none of the constants carry @JsonPropertyDescription.
+            // The provider returns null — no oneOf is emitted.
+            val converter = object : JacksonOutputConverter<NoDescriptionsHolder>(NoDescriptionsHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val valueNode = schema.path("properties").path("value")
+            assertThat(valueNode.has("enum")).isTrue()
+            assertThat(valueNode.has("oneOf")).isFalse()
+        }
+
+        @Test
+        fun `@EnumAsOneOf enum nested inside a List emits oneOf for the array items`() {
+            // Reproduces the real-world shape from issue #2028:
+            // record Holder(List<Priority> priorities) — the enum is not a direct field,
+            // it is the element type of a collection. Victools resolves the element type
+            // and calls the provider, so the annotation check inside the provider catches it.
+            val converter = object : JacksonOutputConverter<ListPriorityHolder>(ListPriorityHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+            val itemsNode = schema.path("properties").path("priorities").path("items")
+
+            assertThat(itemsNode.has("oneOf")).isTrue()
+            assertThat(itemsNode.has("enum")).isFalse()
+            assertThat(itemsNode.path("type").asText()).isEqualTo("string")
+
+            val oneOf = itemsNode.path("oneOf")
+            val urgent = oneOf.first { it.path("const").asText() == "URGENT" }
+            assertThat(urgent.path("description").asText()).isEqualTo("Needs same-day response")
+        }
+
+        @Test
+        fun `@EnumAsOneOf enum inside a record inside a List emits oneOf — Nathan's exact shape`() {
+            // Reproduces the deepest shape from issue #2028:
+            // record DeepHolder(List<Mapping> mappings)
+            // record Mapping(Priority priority)
+            // The enum is two levels deep — inside a nested data class inside a List.
+            val converter = object : JacksonOutputConverter<DeepHolder>(DeepHolder::class.java, objectMapper) {
+                override fun schemaGeneratorConfigBuilder() =
+                    super.schemaGeneratorConfigBuilder().with(EnumConstantDescriptionProvider(objectMapper))
+            }
+            val schema = jacksonObjectMapper().readTree(converter.getJsonSchema())
+
+            // Navigate: properties -> mappings -> items -> properties -> priority
+            val priorityNode = schema
+                .path("properties").path("mappings")
+                .path("items")
+                .path("properties").path("priority")
+
+            assertThat(priorityNode.has("oneOf")).isTrue()
+            assertThat(priorityNode.has("enum")).isFalse()
+            assertThat(priorityNode.path("type").asText()).isEqualTo("string")
+
+            val oneOf = priorityNode.path("oneOf")
+            val urgent = oneOf.first { it.path("const").asText() == "URGENT" }
+            assertThat(urgent.path("description").asText()).isEqualTo("Needs same-day response")
+        }
+    }
 }
 
 private fun tools.jackson.databind.JsonNode.requiredFieldNamesOrRefResolved(
@@ -687,4 +1047,16 @@ private fun tools.jackson.databind.JsonNode.requiredFieldNamesOrRefResolved(
     }
 
     return requiredFieldNames()
+}
+
+private fun tools.jackson.databind.JsonNode.requiredFieldNamesOfObjectsDeclaring(propertyName: String): List<Set<String>> {
+    val found = mutableListOf<Set<String>>()
+    fun walk(node: tools.jackson.databind.JsonNode) {
+        if (node.path("properties").has(propertyName)) {
+            found.add(node.requiredFieldNames())
+        }
+        node.values().forEach { walk(it) }
+    }
+    walk(this)
+    return found
 }

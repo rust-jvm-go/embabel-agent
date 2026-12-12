@@ -23,8 +23,8 @@ import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.json.JsonMapper
 import com.github.victools.jsonschema.generator.*
-import com.github.victools.jsonschema.module.jackson.JacksonModule
 import com.github.victools.jsonschema.module.jackson.JacksonOption
+import com.github.victools.jsonschema.module.jackson.JacksonSchemaModule
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.ai.converter.StructuredOutputConverter
@@ -122,20 +122,28 @@ open class JacksonOutputConverter<T : Any> protected constructor(
     /**
      * Template method that allows for customization of the JSON Schema generator.
      * By defaults, this method generates a configuration that uses [Draft 2020-12](https://json-schema.org/draft/2020-12#draft-2020-12)
-     * of the specification, with the [JacksonModule] enabled.
+     * of the specification, with the [JacksonSchemaModule] enabled.
+     * A Kotlin `T?` field without a constructor default is rendered nullable, in the same shape
+     * as a Java `Optional<T>`, for example `{"type": ["string", "null"]}`. A `T?` with a default
+     * keeps its plain type, so a missing value takes the default.
      */
     protected open fun schemaGeneratorConfigBuilder(): SchemaGeneratorConfigBuilder {
-        return SchemaGeneratorConfigBuilder(
+        val builder = SchemaGeneratorConfigBuilder(
             SchemaVersion.DRAFT_2020_12,
             OptionPreset.PLAIN_JSON
         )
             .with(
-                JacksonModule(
+                JacksonSchemaModule(
                     JacksonOption.RESPECT_JSONPROPERTY_REQUIRED,
                     JacksonOption.RESPECT_JSONPROPERTY_ORDER
                 )
             )
-            .with(Option.FORBIDDEN_ADDITIONAL_PROPERTIES_BY_DEFAULT);
+            .with(Option.FORBIDDEN_ADDITIONAL_PROPERTIES_BY_DEFAULT)
+        // null leaves other fields, such as Optional<T> or a Kotlin T? with a default, to the generator's own rules.
+        builder.forFields().withNullableCheck { field ->
+            isKotlinNullableWithoutDefault(field.declaringType.erasedType, field.declaredName).takeIf { it }
+        }
+        return builder
     }
 
     /**
@@ -149,7 +157,38 @@ open class JacksonOutputConverter<T : Any> protected constructor(
     override fun convert(text: String): T {
         val unwrapped = unwrapJson(text)
         try {
-            return lenientMapper.readValue<Any?>(unwrapped, lenientMapper.constructType(this.type)) as T
+            // A JSON "null" fails this cast with a NullPointerException, as before parse was extracted.
+            return parse(unwrapped) as T
+        } catch (e: JacksonException) {
+            logger.error(
+                // Spring AI 2.0 removed org.springframework.ai.util.LoggingMarkers; reproduce the
+                // same SLF4J marker ("SENSITIVE") so existing sensitive-data log filtering still applies.
+                MarkerFactory.getMarker("SENSITIVE"),
+                "Could not parse the given text to the desired target type: \"{}\" into {}", unwrapped, this.type
+            )
+            throw RuntimeException(e)
+        }
+    }
+
+    /**
+     * Same conversion as [convert], but returns null instead of logging an error and throwing.
+     * For callers that only probe whether [text] converts, where a failure is expected and not an error.
+     * Any [RuntimeException] (including [JacksonException]) means "does not convert", so a probe never throws.
+     */
+    internal fun convertOrNull(text: String): T? =
+        try {
+            parse(unwrapJson(text))
+        } catch (_: RuntimeException) {
+            null
+        }
+
+    /**
+     * Parses [unwrapped] to [T], or null for a JSON `null`,
+     * throwing the original [JacksonException] if it cannot be parsed.
+     */
+    private fun parse(unwrapped: String): T? {
+        try {
+            return lenientMapper.readValue<T?>(unwrapped, lenientMapper.constructType(this.type))
         } catch (e: JacksonException) {
             // Some LLMs escape the very quotes that delimit a string value (e.g. `"key": \"value\"`),
             // which Jackson cannot parse. Retry once with those delimiter quotes repaired. The repair
@@ -158,18 +197,12 @@ open class JacksonOutputConverter<T : Any> protected constructor(
             val repaired = fixMalformedEscapedQuotes(unwrapped)
             if (repaired != unwrapped) {
                 try {
-                    return lenientMapper.readValue<Any?>(repaired, lenientMapper.constructType(this.type)) as T
+                    return lenientMapper.readValue<T?>(repaired, lenientMapper.constructType(this.type))
                 } catch (_: JacksonException) {
-                    // fall through and report the original failure below
+                    // fall through and report the original failure
                 }
             }
-            logger.error(
-                // Spring AI 2.0 removed org.springframework.ai.util.LoggingMarkers; reproduce the
-                // same SLF4J marker ("SENSITIVE") so existing sensitive-data log filtering still applies.
-                MarkerFactory.getMarker("SENSITIVE"),
-                "Could not parse the given text to the desired target type: \"{}\" into {}", unwrapped, this.type
-            )
-            throw RuntimeException(e)
+            throw e
         }
     }
 

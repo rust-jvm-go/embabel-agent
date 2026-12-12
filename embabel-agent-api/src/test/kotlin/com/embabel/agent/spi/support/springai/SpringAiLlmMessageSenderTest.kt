@@ -18,6 +18,9 @@ package com.embabel.agent.spi.support.springai
 import com.embabel.agent.spi.loop.LlmMessageRequest
 import com.embabel.agent.spi.loop.NativeStructuredOutputRequest
 import com.embabel.agent.spi.loop.StructuredOutputRequest
+import com.embabel.common.core.thinking.ThinkingBlock
+import com.embabel.common.core.thinking.ThinkingOrigin
+import com.embabel.common.core.thinking.ThinkingTagType
 import com.embabel.chat.AssistantMessageWithToolCalls
 import com.embabel.chat.UserMessage
 import com.embabel.common.ai.autoconfig.NativeStructuredOutputCapability
@@ -64,7 +67,7 @@ class SpringAiLlmMessageSenderTest {
             }
             val structuredOutputRequest = StructuredOutputRequest(
                 name = "Answer",
-                schema = """{"type":"object"}""",
+                schema = """{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}""",
             )
             var configurerSawStructuredOutput: StructuredOutputRequest? = null
             var configurerSawNativeSupport: NativeSupport? = null
@@ -153,7 +156,7 @@ class SpringAiLlmMessageSenderTest {
         }
 
         @Test
-        fun `disables native structured output when schema is incompatible`() {
+        fun `DEFAULT mode disables native structured output when schema is incompatible`() {
             val originalOptions = testChatOptions()
             val capturedPrompt = slot<Prompt>()
             val generation = Generation(SpringAiAssistantMessage("done"))
@@ -194,7 +197,51 @@ class SpringAiLlmMessageSenderTest {
                             name = "MonthItem",
                             schema = """{"type":"object","properties":{"name":{"type":"string"},"temperature":{"type":"integer"}},"additionalProperties":false}""",
                         ),
-                        nativeStructuredOutputMode = NativeStructuredOutputMode.ENABLED,
+                        nativeStructuredOutputMode = NativeStructuredOutputMode.DEFAULT,
+                    ),
+                )
+            )
+
+            assertThat(configurerSawStructuredOutput).isNull()
+            assertThat(capturedPrompt.captured.options).isSameAs(originalOptions)
+        }
+
+        @Test
+        fun `DEFAULT mode disables native structured output when schema has no properties — Map or untyped object`() {
+            val originalOptions = testChatOptions()
+            val capturedPrompt = slot<Prompt>()
+            val generation = Generation(SpringAiAssistantMessage("done"))
+            val mockMetadata = mockk<ChatResponseMetadata> { every { usage } returns null }
+            val chatResponse = mockk<ChatResponse> {
+                every { result } returns generation
+                every { results } returns listOf(generation)
+                every { metadata } returns mockMetadata
+            }
+            val chatModel = mockk<ChatModel> { every { call(capture(capturedPrompt)) } returns chatResponse }
+            var configurerSawStructuredOutput: StructuredOutputRequest? = null
+            val sender = SpringAiLlmMessageSender(
+                chatModel = chatModel,
+                chatOptions = originalOptions,
+                nativeStructuredOutputConfigurer = SpringAiNativeStructuredOutputConfigurer { options, request, _, _ ->
+                    configurerSawStructuredOutput = request
+                    if (request == null) options else testChatOptions()
+                },
+                nativeSupport = NativeSupport(
+                    structuredOutput = NativeStructuredOutputCapability(supported = true, strategy = "response_format")
+                ),
+            )
+
+            sender.call(
+                LlmMessageRequest(
+                    messages = listOf(UserMessage("Create answer")),
+                    tools = emptyList(),
+                    nativeStructuredOutputRequest = NativeStructuredOutputRequest(
+                        structuredOutputRequest = StructuredOutputRequest(
+                            name = "Answer",
+                            // Map<K,V>-style schema: type=object but no properties — rejected before configurer
+                            schema = """{"type":"object","additionalProperties":false}""",
+                        ),
+                        nativeStructuredOutputMode = NativeStructuredOutputMode.DEFAULT,
                     ),
                 )
             )
@@ -672,6 +719,61 @@ class SpringAiLlmMessageSenderTest {
             assertThat(built).extracting("temperature").isNull()
             assertThat(built).extracting("topP").isEqualTo(0.9)
             assertThat(built).extracting("maxTokens").isEqualTo(100)
+        }
+    }
+
+    @Nested
+    inner class NativeThinkingExtractorTests {
+
+        private fun minimalChatResponse(): ChatResponse {
+            val generation = Generation(SpringAiAssistantMessage("answer"))
+            val mockMetadata = mockk<ChatResponseMetadata> { every { usage } returns null }
+            return mockk {
+                every { result } returns generation
+                every { results } returns listOf(generation)
+                every { metadata } returns mockMetadata
+            }
+        }
+
+        @Test
+        fun `thinking blocks from extractor appear in LlmMessageResponse`() {
+            val block = ThinkingBlock(
+                content = "I should consider the context",
+                tagType = ThinkingTagType.NO_PREFIX,
+                tagValue = "",
+                origin = ThinkingOrigin.NATIVE,
+            )
+            val chatModel = mockk<ChatModel> {
+                every { call(any<Prompt>()) } returns minimalChatResponse()
+            }
+            val sender = SpringAiLlmMessageSender(
+                chatModel = chatModel,
+                chatOptions = testChatOptions(),
+                nativeThinkingExtractor = SpringAiNativeThinkingExtractor { listOf(block) },
+            )
+
+            val response = sender.call(
+                LlmMessageRequest(messages = listOf(com.embabel.chat.UserMessage("hi")), tools = emptyList()),
+            )
+
+            assertThat(response.thinkingBlocks).containsExactly(block)
+        }
+
+        @Test
+        fun `NOOP extractor leaves thinkingBlocks empty`() {
+            val chatModel = mockk<ChatModel> {
+                every { call(any<Prompt>()) } returns minimalChatResponse()
+            }
+            val sender = SpringAiLlmMessageSender(
+                chatModel = chatModel,
+                chatOptions = testChatOptions(),
+            )
+
+            val response = sender.call(
+                LlmMessageRequest(messages = listOf(com.embabel.chat.UserMessage("hi")), tools = emptyList()),
+            )
+
+            assertThat(response.thinkingBlocks).isEmpty()
         }
     }
 

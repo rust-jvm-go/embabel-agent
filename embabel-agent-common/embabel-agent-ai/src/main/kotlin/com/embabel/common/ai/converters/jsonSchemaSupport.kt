@@ -16,6 +16,7 @@
 package com.embabel.common.ai.converters
 
 import com.fasterxml.jackson.annotation.JsonProperty
+import org.slf4j.LoggerFactory
 import tools.jackson.databind.JavaType
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
@@ -25,9 +26,15 @@ import tools.jackson.databind.node.ObjectNode
 import jakarta.validation.constraints.NotNull
 import java.lang.reflect.Field
 import java.lang.reflect.Modifier
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.Metadata
+import kotlin.reflect.KProperty1
 import kotlin.reflect.full.memberProperties
+import kotlin.reflect.full.primaryConstructor
+
+private val logger = LoggerFactory.getLogger("com.embabel.common.ai.converters.jsonSchemaSupport")
 
 private val jsonSchemaObjectMapper = JsonMapper.builder().build()
 
@@ -49,6 +56,8 @@ private val unsupportedJsonSchemaKeywords = setOf(
 
 private val schemaPropertyMetadataCache = ConcurrentHashMap<Class<*>, Map<String, SchemaPropertyMetadata>>()
 
+private val kotlinNullableWithoutDefaultCache = ConcurrentHashMap<Class<*>, Set<String>>()
+
 /**
  * Parse JSON Schema text into a [JsonNode].
  *
@@ -60,7 +69,7 @@ fun parseJsonSchema(schema: String): JsonNode? =
 /**
  * Return the schema `type` value if present.
  */
-fun JsonNode.schemaType(): String? = get("type")?.asString()
+fun JsonNode.schemaType(): String? = get("type")?.let { if (it.isArray) null else it.asString() }
 
 /**
  * Return the `properties` node if present.
@@ -97,11 +106,17 @@ fun JsonNode.itemsNode(): JsonNode? = get("items")
  * This is deliberately conservative. It uses only signals Embabel already trusts:
  * Kotlin nullability, explicit `@JsonProperty(required = true)`, bean validation
  * `@NotNull`, and Java primitives.
+ *
+ * A Kotlin `T?` property without a constructor default is required too when its schema admits
+ * `null`, as the schema generator renders it for a [JacksonOutputConverter]: native structured
+ * output needs every property required, and the model then answers `null` instead of omitting
+ * the property. A `T?` with a default stays optional unless annotated, so the default applies.
  */
 fun JsonNode.normalizeRequiredFields(type: java.lang.reflect.Type, objectMapper: ObjectMapper): JsonNode =
     apply {
         val javaType = objectMapper.typeFactory.constructType(type)
-        normalizeRequiredFields(this, javaType, objectMapper, this)
+        normalizeRequiredFields(this, javaType, objectMapper, this, Collections.newSetFromMap(IdentityHashMap()))
+        logger.debug("Normalized schema for {}: {}", type.typeName, this)
     }
 
 /**
@@ -109,6 +124,9 @@ fun JsonNode.normalizeRequiredFields(type: java.lang.reflect.Type, objectMapper:
  *
  * Traversal is conservative and order-aware:
  * - local `$ref` targets are resolved first, so referenced object definitions are normalized in place
+ * - an `anyOf` with one non-null branch is walked through, as a nullable `$ref` or enum is wrapped in one;
+ *   one with several non-null branches holds polymorphic subtypes and is left as generated
+ * - each node is normalized once, so a type that refers to itself through `$ref` cannot loop
  * - object nodes are then matched against the runtime type's property metadata
  * - array `items` and object `additionalProperties` are traversed recursively when they contain object schemas
  *
@@ -119,23 +137,37 @@ private fun normalizeRequiredFields(
     javaType: JavaType,
     objectMapper: ObjectMapper,
     rootSchemaNode: JsonNode,
+    visitedNodes: MutableSet<ObjectNode>,
 ) {
     val objectNode = schemaNode as? ObjectNode ?: return
+    if (!visitedNodes.add(objectNode)) {
+        return
+    }
 
     resolveLocalSchemaRef(rootSchemaNode, objectNode)?.let { resolvedNode ->
-        normalizeRequiredFields(resolvedNode, javaType, objectMapper, rootSchemaNode)
+        normalizeRequiredFields(resolvedNode, javaType, objectMapper, rootSchemaNode, visitedNodes)
+        return
+    }
+
+    objectNode.get("anyOf")?.takeIf { it.isArray }?.let { branches ->
+        // Only a nullable wrapper's single branch has javaType's properties. Several non-null
+        // branches are polymorphic subtypes; walking them with the base type would drop
+        // subtype-only required fields, so they keep the generator's own required lists.
+        branches.singleOrNull { it.schemaType() != "null" }?.let { branch ->
+            normalizeRequiredFields(branch, javaType, objectMapper, rootSchemaNode, visitedNodes)
+        }
         return
     }
 
     when {
         objectNode.schemaType() == "array" || objectNode.itemsNode() != null -> {
-            normalizeArraySchema(objectNode, javaType, objectMapper, rootSchemaNode)
+            normalizeArraySchema(objectNode, javaType, objectMapper, rootSchemaNode, visitedNodes)
         }
 
         objectNode.schemaType() == "object" ||
             objectNode.propertiesNode() != null ||
             objectNode.additionalPropertiesNode() != null -> {
-            normalizeObjectSchema(objectNode, javaType, objectMapper, rootSchemaNode)
+            normalizeObjectSchema(objectNode, javaType, objectMapper, rootSchemaNode, visitedNodes)
         }
     }
 }
@@ -145,6 +177,7 @@ private fun normalizeObjectSchema(
     javaType: JavaType,
     objectMapper: ObjectMapper,
     rootSchemaNode: JsonNode,
+    visitedNodes: MutableSet<ObjectNode>,
 ) {
     val required = linkedSetOf<String>()
     val propertiesByName = resolveSchemaPropertyMetadata(javaType, objectMapper)
@@ -154,12 +187,16 @@ private fun normalizeObjectSchema(
         val propertySchema = propertiesNode.get(propertyName) as? ObjectNode ?: return@forEach
         val property = propertiesByName[propertyName] ?: return@forEach
 
-        if (property.required) {
+        // Kotlin puts nullability in the type: a non-null `T` is already in property.required. A `T?`
+        // without a default is required too, since native output needs every property and the model
+        // can answer null for it. admitsNull first checks the generator really rendered it nullable,
+        // so the model is never made to send a value it has no way to leave empty.
+        if (property.required || (property.kotlinNullable && propertySchema.admitsNull(rootSchemaNode))) {
             required.add(propertyName)
         }
 
         property.childType?.let { childType ->
-            normalizeRequiredFields(propertySchema, childType, objectMapper, rootSchemaNode)
+            normalizeRequiredFields(propertySchema, childType, objectMapper, rootSchemaNode, visitedNodes)
         }
     }
 
@@ -172,7 +209,7 @@ private fun normalizeObjectSchema(
     objectNode.additionalPropertiesNode()?.let { additionalProperties ->
         if (additionalProperties is ObjectNode) {
             javaType.contentType?.let { contentType ->
-                normalizeRequiredFields(additionalProperties, contentType, objectMapper, rootSchemaNode)
+                normalizeRequiredFields(additionalProperties, contentType, objectMapper, rootSchemaNode, visitedNodes)
             }
         }
     }
@@ -183,11 +220,12 @@ private fun normalizeArraySchema(
     javaType: JavaType,
     objectMapper: ObjectMapper,
     rootSchemaNode: JsonNode,
+    visitedNodes: MutableSet<ObjectNode>,
 ) {
     val itemsNode = objectNode.itemsNode()
     if (itemsNode is ObjectNode) {
         javaType.contentType?.let { contentType ->
-            normalizeRequiredFields(itemsNode, contentType, objectMapper, rootSchemaNode)
+            normalizeRequiredFields(itemsNode, contentType, objectMapper, rootSchemaNode, visitedNodes)
         }
     }
 }
@@ -252,15 +290,21 @@ private fun resolveJavaSchemaPropertyMetadata(
 private fun BeanPropertyDefinition.toSchemaPropertyMetadata(
     ownerType: Class<*>,
 ): SchemaPropertyMetadata {
+    // internalName is the Kotlin property name even when @JsonProperty or a naming strategy renames it.
+    val kotlinProperty = findKotlinProperty(ownerType, internalName)
+        ?: if (name != internalName) findKotlinProperty(ownerType, name) else null
     val required = isRequired ||
         hasTrustedRequiredAnnotation(primaryMember) ||
         hasTrustedRequiredAnnotation(field) ||
         hasTrustedRequiredAnnotation(getter) ||
-        isKotlinNonNull(ownerType, name)
+        kotlinProperty?.returnType?.isMarkedNullable == false
 
     return SchemaPropertyMetadata(
         required = required,
-        childType = primaryMember?.type,
+        childType = primaryMember?.type?.let { type ->
+            if (type.isReferenceType) type.referencedType ?: type.containedType(0) else type
+        },
+        kotlinNullable = kotlinProperty?.let { isKotlinNullableWithoutDefault(ownerType, it.name) } == true,
     )
 }
 
@@ -269,9 +313,10 @@ private fun Field.toSchemaPropertyMetadata(objectMapper: ObjectMapper): SchemaPr
         getAnnotation(JsonProperty::class.java)?.required == true ||
         isAnnotationPresent(NotNull::class.java)
 
+    val javaType = objectMapper.typeFactory.constructType(genericType)
     return SchemaPropertyMetadata(
         required = required,
-        childType = objectMapper.typeFactory.constructType(genericType),
+        childType = if (javaType.isReferenceType) javaType.referencedType ?: javaType.containedType(0) else javaType,
     )
 }
 
@@ -282,18 +327,60 @@ private fun hasTrustedRequiredAnnotation(member: tools.jackson.databind.introspe
         )
 }
 
-private fun isKotlinNonNull(ownerType: Class<*>, propertyName: String): Boolean {
-    if (!ownerType.isAnnotationPresent(Metadata::class.java)) {
-        return false
+/**
+ * True when [propertyName] is a Kotlin property of [ownerType] declared as `T?` without a
+ * constructor default value. Such a property is rendered required and nullable.
+ * False for Java classes and for names that are not Kotlin properties.
+ *
+ * A `T?` with a default, such as `val retries: Int? = 3`, keeps the plain optional schema:
+ * a required property would make a native model answer `null`, and Jackson's Kotlin module
+ * binds that `null` over the default, which it applies only to a missing property.
+ */
+internal fun isKotlinNullableWithoutDefault(ownerType: Class<*>, propertyName: String): Boolean =
+    propertyName in kotlinNullableWithoutDefaultNames(ownerType)
+
+// Cached per class: the schema generator asks once per field each time it builds a schema,
+// and a converter, so a schema, is built for every LLM call.
+private fun kotlinNullableWithoutDefaultNames(ownerType: Class<*>): Set<String> =
+    kotlinNullableWithoutDefaultCache.computeIfAbsent(ownerType) { type ->
+        if (!type.isAnnotationPresent(Metadata::class.java)) {
+            return@computeIfAbsent emptySet()
+        }
+        val parametersWithDefault = type.kotlin.primaryConstructor?.parameters
+            ?.filter { it.isOptional }
+            ?.mapNotNullTo(HashSet()) { it.name }
+            .orEmpty()
+        type.kotlin.memberProperties
+            .filter { it.returnType.isMarkedNullable && it.name !in parametersWithDefault }
+            .mapTo(HashSet()) { it.name }
     }
 
-    val kotlinProperty = ownerType.kotlin.memberProperties.firstOrNull { it.name == propertyName }
-    return kotlinProperty != null && !kotlinProperty.returnType.isMarkedNullable
+private fun findKotlinProperty(ownerType: Class<*>, propertyName: String): KProperty1<*, *>? {
+    if (!ownerType.isAnnotationPresent(Metadata::class.java)) {
+        return null
+    }
+    return ownerType.kotlin.memberProperties.firstOrNull { it.name == propertyName }
+}
+
+/**
+ * True when the schema accepts JSON `null`: a `["T", "null"]` type union, or an `anyOf`
+ * with a `{"type": "null"}` branch, which the schema generator uses for nullable enums and for
+ * a `$ref` to a type also referenced as non-null. A type referenced only as nullable gets a
+ * nullable definition of its own, reached by a plain local `$ref`, which is followed here.
+ */
+private fun JsonNode.admitsNull(rootSchemaNode: JsonNode): Boolean {
+    val resolved = (this as? ObjectNode)?.let { resolveLocalSchemaRef(rootSchemaNode, it) } ?: this
+    val type = resolved.get("type")
+    if (type != null && type.isArray && type.any { it.isString && it.asString() == "null" }) {
+        return true
+    }
+    return resolved.get("anyOf")?.takeIf { it.isArray }?.any { it.schemaType() == "null" } == true
 }
 
 private data class SchemaPropertyMetadata(
     val required: Boolean,
     val childType: JavaType?,
+    val kotlinNullable: Boolean = false,
 )
 
 /**

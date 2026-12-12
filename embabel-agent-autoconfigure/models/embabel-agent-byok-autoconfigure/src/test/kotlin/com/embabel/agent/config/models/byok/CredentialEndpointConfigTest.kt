@@ -29,6 +29,7 @@ import com.embabel.agent.spi.support.springai.SpringAiLlmService
 import com.embabel.common.ai.model.ByRoleModelSelectionCriteria
 import com.embabel.common.ai.model.ConfigurableModelProvider
 import com.embabel.common.ai.model.ConfigurableModelProviderProperties
+import com.embabel.common.ai.model.CredentialEmbeddingServiceFactory
 import com.embabel.common.ai.model.CredentialEndpoint
 import com.embabel.common.ai.model.CredentialEndpointResolver
 import com.embabel.common.ai.model.CredentialLlmServiceFactory
@@ -39,12 +40,16 @@ import com.embabel.common.ai.model.ModelSelectionContextHolder
 import com.embabel.common.ai.model.PricingModel
 import com.embabel.common.ai.model.ProviderCredential
 import org.assertj.core.api.Assertions.assertThat
+import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
+import org.springframework.ai.openai.OpenAiChatModel
+import org.springframework.beans.factory.support.GenericBeanDefinition
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.FilteredClassLoader
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.ApplicationContext
+import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.core.Ordered
@@ -52,7 +57,11 @@ import org.springframework.core.annotation.Order
 import com.embabel.chat.UserMessage
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.time.Duration
 import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -87,6 +96,9 @@ class CredentialEndpointConfigTest {
 
         /** Bean name of the shipped Anthropic factory. */
         const val ANTHROPIC_FACTORY_BEAN = "anthropicCredentialLlmServiceFactory"
+
+        /** Bean name of the shipped OpenAI-compatible embedding factory. */
+        const val EMBEDDING_FACTORY_BEAN = "openAiCompatibleCredentialEmbeddingServiceFactory"
 
         /** Name carried by the service an overriding application builds, to tell it apart. */
         const val OVERRIDE_SERVICE_NAME = "from-the-application"
@@ -160,8 +172,8 @@ class CredentialEndpointConfigTest {
             AnthropicModels.PROVIDER to AnthropicModels.CLAUDE_HAIKU_4_5,
             OpenAiModels.PROVIDER to OpenAiModels.GPT_41_MINI,
             DeepSeekModels.PROVIDER to DeepSeekModels.DEEPSEEK_V4_FLASH,
-            MistralAiModels.PROVIDER to MistralAiModels.MINISTRAL_8B,
-            GoogleGenAiModels.PROVIDER to GoogleGenAiModels.GEMINI_2_5_FLASH,
+            MistralAiModels.PROVIDER to MistralAiModels.MINISTRAL_3_8B,
+            GoogleGenAiModels.PROVIDER to GoogleGenAiModels.GEMINI_3_5_FLASH_LITE,
             AtlasCloudModels.PROVIDER to AtlasCloudModels.QWEN3_5_FLASH,
         )
         contextRunner.run { context ->
@@ -196,6 +208,23 @@ class CredentialEndpointConfigTest {
     }
 
     @Test
+    fun `an OpenAI API format override applies to a user key`() {
+        contextRunner
+            .withPropertyValues(
+                "embabel.agent.platform.models.openai.api-format-overrides[${OpenAiModels.GPT_54_MINI}]=CHAT_COMPLETIONS"
+            )
+            .run { context ->
+                val service = build(
+                    factoriesIn(context),
+                    OpenAiModels.PROVIDER,
+                    OpenAiModels.GPT_54_MINI,
+                ) as SpringAiLlmService
+
+                assertInstanceOf(OpenAiChatModel::class.java, service.chatModel)
+            }
+    }
+
+    @Test
     fun `a model name this framework version has never heard of still builds`() {
         /*
          * The model name comes from configuration, and a provider ships new ones between framework
@@ -224,7 +253,7 @@ class CredentialEndpointConfigTest {
             assertThat(build(factories, "OPENAI", OpenAiModels.GPT_41_MINI)).isNotNull()
             assertThat(build(factories, "anthropic", AnthropicModels.CLAUDE_HAIKU_4_5)).isNotNull()
             assertThat(build(factories, "ANTHROPIC", AnthropicModels.CLAUDE_HAIKU_4_5)).isNotNull()
-            assertThat(build(factories, "mistral ai", MistralAiModels.MINISTRAL_8B)).isNotNull()
+            assertThat(build(factories, "mistral ai", MistralAiModels.MINISTRAL_3_8B)).isNotNull()
             assertThat(build(factories, "deepseek", DeepSeekModels.DEEPSEEK_V4_FLASH)).isNotNull()
         }
     }
@@ -234,7 +263,7 @@ class CredentialEndpointConfigTest {
         // A credential carries whatever the application stored. If that spelling reached the built
         // service, cost and metadata lookups would key on two names for one provider.
         contextRunner.run { context ->
-            val service = build(factoriesIn(context), "MISTRAL AI", MistralAiModels.MINISTRAL_8B)
+            val service = build(factoriesIn(context), "MISTRAL AI", MistralAiModels.MINISTRAL_3_8B)
 
             assertThat(service?.provider).isEqualTo(MistralAiModels.PROVIDER)
         }
@@ -312,6 +341,55 @@ class CredentialEndpointConfigTest {
                 assertThat(context.getBeansOfType(CredentialLlmServiceFactory::class.java)).isEmpty()
                 assertThat(context).hasBean(SetupRequiredLlm.NAME)
             }
+    }
+
+    @Test
+    fun `the configuration loads when the OpenAI module is really absent from the classpath`() {
+        contextWithout("com.embabel.agent.openai.", "org.springframework.ai.openai.").use { context ->
+            assertThat(context.getBeansOfType(CredentialLlmServiceFactory::class.java))
+                .containsOnlyKeys(ANTHROPIC_FACTORY_BEAN)
+            assertThat(context.getBeansOfType(CredentialEmbeddingServiceFactory::class.java)).isEmpty()
+        }
+    }
+
+    @Test
+    fun `the configuration loads when the Anthropic module is really absent from the classpath`() {
+        contextWithout("com.embabel.agent.anthropic.", "org.springframework.ai.anthropic.", "com.anthropic.").use { context ->
+            assertThat(context.getBeansOfType(CredentialLlmServiceFactory::class.java))
+                .containsOnlyKeys(OPENAI_COMPATIBLE_FACTORY_BEAN)
+            assertThat(context.getBeansOfType(CredentialEmbeddingServiceFactory::class.java))
+                .containsOnlyKeys(EMBEDDING_FACTORY_BEAN)
+        }
+    }
+
+    @Test
+    fun `the OpenAI factory builds a service when the Anthropic module is really absent from the classpath`() {
+        contextWithout("com.embabel.agent.anthropic.", "org.springframework.ai.anthropic.", "com.anthropic.").use { context ->
+            assertThat(build(factoriesIn(context), OpenAiModels.PROVIDER, OpenAiModels.GPT_41_MINI)?.name)
+                .isEqualTo(OpenAiModels.GPT_41_MINI)
+        }
+    }
+
+    /**
+     * A started context whose BYOK configuration classes are loaded by a
+     * [WithoutPackagesClassLoader], so every class they name resolves through it and the given
+     * packages are missing.
+     *
+     * The auto-configuration is registered by class name, as Spring Boot imports it, so Spring
+     * reads its annotations from bytecode. [ApplicationContextRunner] cannot be used: it loads
+     * configuration classes through the test's class loader.
+     */
+    private fun contextWithout(vararg absentPackages: String): AnnotationConfigApplicationContext {
+        val classLoader = WithoutPackagesClassLoader(javaClass.classLoader, absentPackages.toList())
+        return AnnotationConfigApplicationContext().apply {
+            setClassLoader(classLoader)
+            beanFactory.beanClassLoader = classLoader
+            registerBeanDefinition(
+                AgentByokAutoConfiguration::class.java.name,
+                GenericBeanDefinition().apply { beanClassName = AgentByokAutoConfiguration::class.java.name },
+            )
+            refresh()
+        }
     }
 
     @Test
@@ -543,6 +621,103 @@ class CredentialEndpointConfigTest {
         }
     }
 
+    /**
+     * A user's key reaches the same endpoint the deployment's would, so it gets the same timeouts:
+     * nothing about a slow model changes because a different key pays for the call.
+     */
+    @Nested
+    inner class Timeouts {
+
+        @Test
+        fun `a user key's chat call gives up after the provider's configured read timeout`() {
+            withHangingGateway { gateway, requests ->
+                contextRunner
+                    .withUserConfiguration(OwnGatewayEndpoint::class.java)
+                    .withPropertyValues("embabel.agent.platform.models.ourgateway.read-timeout=300ms")
+                    .run { context ->
+                        val service = build(factoriesIn(context), GATEWAY_PROVIDER, "slow-model", gateway)
+
+                        assertFailsWithinTenSeconds {
+                            service?.createMessageSender(LlmOptions())?.call(listOf(UserMessage("Hi")), emptyList())
+                        }
+                        assertThat(requests.get()).describedAs("timed-out attempts").isEqualTo(3)
+                    }
+            }
+        }
+
+        @Test
+        fun `a user key's embedding gives up after the provider's configured read timeout`() {
+            withHangingGateway { gateway, requests ->
+                OwnGatewayEndpoint.gatewayUrl.set(gateway)
+                contextRunner
+                    .withUserConfiguration(OwnGatewayEndpoint::class.java)
+                    .withPropertyValues("embabel.agent.platform.models.ourgateway.read-timeout=300ms")
+                    .run { context ->
+                        val factory = context.getBean(CredentialEmbeddingServiceFactory::class.java)
+
+                        assertFailsWithinTenSeconds {
+                            factory.createEmbeddingService(ProviderCredential(GATEWAY_PROVIDER, TEST_API_KEY), "slow-embedding")
+                        }
+                        assertThat(requests.get()).describedAs("timed-out attempts").isEqualTo(3)
+                    }
+            }
+        }
+
+        @Test
+        fun `a malformed timeout fails the call with an exception naming the property`() {
+            contextRunner
+                .withUserConfiguration(OwnGatewayEndpoint::class.java)
+                .withPropertyValues("embabel.agent.platform.models.ourgateway.read-timeout=five minutes")
+                .run { context ->
+                    assertThat(context).hasNotFailed()
+                    repeat(2) {
+                        val failure = runCatching { build(factoriesIn(context), GATEWAY_PROVIDER, "any-model") }
+                            .exceptionOrNull()
+                        assertThat(failure).isInstanceOf(InvalidProviderTimeoutException::class.java)
+                        assertThat((failure as InvalidProviderTimeoutException).property)
+                            .isEqualTo("embabel.agent.platform.models.ourgateway.read-timeout")
+                    }
+                }
+        }
+
+        @Test
+        fun `a built-in provider reads the prefix its own module configures`() {
+            assertThat(CredentialEndpointConfig.timeoutPrefixFor(OpenAiModels.PROVIDER))
+                .isEqualTo("embabel.agent.platform.models.openai")
+            assertThat(CredentialEndpointConfig.timeoutPrefixFor(GoogleGenAiModels.PROVIDER))
+                .isEqualTo("embabel.agent.platform.models.gemini")
+            assertThat(CredentialEndpointConfig.timeoutPrefixFor(MistralAiModels.PROVIDER))
+                .isEqualTo("embabel.agent.platform.models.mistralai")
+        }
+
+        private fun withHangingGateway(test: (String, AtomicInteger) -> Unit) {
+            val server = HttpServer.create(InetSocketAddress(0), 0)
+            val release = CountDownLatch(1)
+            val requests = AtomicInteger()
+            server.executor = Executors.newCachedThreadPool()
+            server.createContext("/") { exchange ->
+                requests.incrementAndGet()
+                exchange.requestBody.use { it.readBytes() }
+                release.await(60, TimeUnit.SECONDS)
+                exchange.close()
+            }
+            server.start()
+            try {
+                test("http://localhost:${server.address.port}", requests)
+            } finally {
+                release.countDown()
+                server.stop(0)
+                OwnGatewayEndpoint.gatewayUrl.set(GATEWAY_URL)
+            }
+        }
+
+        private fun assertFailsWithinTenSeconds(call: () -> Unit) {
+            val started = System.nanoTime()
+            assertThat(runCatching(call).isFailure).describedAs("call should fail").isTrue()
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(10))
+        }
+    }
+
     /** An application bringing a provider of its own: one value, no SPI import. */
     @Configuration(proxyBeanMethods = false)
     class OwnGatewayEndpoint {
@@ -584,5 +759,38 @@ class CredentialEndpointConfigTest {
             if (!credential.provider.equals(OpenAiModels.PROVIDER, ignoreCase = true)) null
             else CredentialEndpoint.OpenAiCompatible(provider = PROXIED_OPENAI_PROVIDER, baseUrl = GATEWAY_URL)
         }
+    }
+}
+
+/**
+ * Loads the BYOK configuration classes itself and refuses every class in [absentPackages], so a
+ * test sees what an application without an optional provider module sees.
+ *
+ * [FilteredClassLoader] cannot show this. The configuration class is already loaded by the test's
+ * class loader, which has both provider modules, so the types named in its method signatures
+ * resolve there whatever the filter says.
+ */
+private class WithoutPackagesClassLoader(
+    parent: ClassLoader,
+    private val absentPackages: List<String>,
+) : ClassLoader(parent) {
+
+    private val ownPackages = listOf(
+        "com.embabel.agent.config.models.byok.",
+        "com.embabel.agent.autoconfigure.models.byok.",
+    )
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> = synchronized(getClassLoadingLock(name)) {
+        when {
+            absentPackages.any(name::startsWith) -> throw ClassNotFoundException(name)
+            ownPackages.none(name::startsWith) -> super.loadClass(name, resolve)
+            else -> findLoadedClass(name) ?: defineOwn(name)
+        }
+    }
+
+    private fun defineOwn(name: String): Class<*> {
+        val bytes = parent.getResourceAsStream(name.replace('.', '/') + ".class")?.use { it.readBytes() }
+            ?: throw ClassNotFoundException(name)
+        return defineClass(name, bytes, 0, bytes.size)
     }
 }

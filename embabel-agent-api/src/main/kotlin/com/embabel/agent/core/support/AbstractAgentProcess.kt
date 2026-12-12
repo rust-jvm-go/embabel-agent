@@ -110,19 +110,27 @@ abstract class AbstractAgentProcess(
                 // Will reach checkpoint - set signal for deferred termination
                 setTerminationRequest(TerminationSignal(TerminationScope.AGENT, reason))
             }
+            AgentProcessStatusCode.COMPLETED,
             AgentProcessStatusCode.KILLED,
             AgentProcessStatusCode.FAILED,
             AgentProcessStatusCode.TERMINATED -> {
                 // Already in terminal state - ignore
                 logger.info("Process {} already {}, ignoring terminate request", id, status)
             }
-            AgentProcessStatusCode.COMPLETED,
             AgentProcessStatusCode.STUCK,
             AgentProcessStatusCode.WAITING,
             AgentProcessStatusCode.PAUSED -> {
                 // No guaranteed next tick - set status immediately
                 logger.info("Terminating process {} (was {}): {}", id, status, reason)
-                setStatus(AgentProcessStatusCode.TERMINATED)
+                val previousStatus = setAndReturnPrevStatus(AgentProcessStatusCode.TERMINATED)
+                // Custom repositories need not inherit the base repository's ephemeral guard.
+                if (!processOptions.ephemeral) {
+                    platformServices.agentProcessRepository.update(this)
+                }
+                if (previousStatus != AgentProcessStatusCode.TERMINATED) {
+                    processContext.onProcessEvent(AgentProcessTerminatedEvent(this))
+                }
+                Unit
             }
         }
     }
@@ -186,6 +194,21 @@ abstract class AbstractAgentProcess(
     private fun childProcesses(): List<AgentProcess> =
         platformServices.agentProcessRepository.findByParentId(id)
 
+    internal val unpricedModelTracker = UnpricedModelTracker(this)
+
+    // Not the interface default, which would read the children twice on every budget check.
+    override fun unpricedModels(): Set<String> =
+        unpricedModelTracker.ownModels() + childProcesses().flatMap { it.unpricedModels() }
+
+    override fun anyCostEstimated(): Boolean =
+        super.anyCostEstimated() || childProcesses().any { it.anyCostEstimated() }
+
+    override fun unpricedLlmModels(): Set<String> =
+        unpricedModelTracker.ownLlmModels() + childProcesses().flatMap { it.unpricedLlmModels() }
+
+    override fun unpricedEmbeddingModels(): Set<String> =
+        unpricedModelTracker.ownEmbeddingModels() + childProcesses().flatMap { it.unpricedEmbeddingModels() }
+
     /** LLM cost = own LLM cost + sum of each child's LLM cost (recursive). */
     override fun cost(): Double =
         ownCost() + childProcesses().sumOf { it.cost() }
@@ -194,15 +217,8 @@ abstract class AbstractAgentProcess(
      * LLM token usage aggregated across the whole subtree.
      * Nulls from children with no invocations are coerced to 0.
      */
-    override fun usage(): Usage {
-        val own = ownUsage()
-        val children = childProcesses()
-        return Usage(
-            (own.promptTokens ?: 0) + children.sumOf { it.usage().promptTokens ?: 0 },
-            (own.completionTokens ?: 0) + children.sumOf { it.usage().completionTokens ?: 0 },
-            null,
-        )
-    }
+    override fun usage(): Usage =
+        childProcesses().fold(ownUsage()) { total, child -> total + child.usage() }
 
     /**
      * Distinct LLMs used anywhere in the subtree, sorted by name.
@@ -265,12 +281,22 @@ abstract class AbstractAgentProcess(
         _status.set(status)
     }
 
+    /** Atomically replace the status and return the value observed before the change. */
+    protected fun setAndReturnPrevStatus(status: AgentProcessStatusCode): AgentProcessStatusCode =
+        _status.getAndSet(status)
+
     override fun kill(): ProcessKilledEvent? {
         // Kill child processes first (recursive)
         val children = platformServices.agentProcessRepository.findByParentId(id)
         children.forEach { child ->
             logger.debug("Killing child process {} of {}", child.id, id)
-            child.kill()
+            // The caller publishes only the root's event: publish each live child's here.
+            // A child that already finished has already reported its end.
+            val wasFinished = child.finished
+            val killEvent = child.kill()
+            if (killEvent != null && !wasFinished) {
+                child.processContext.onProcessEvent(killEvent)
+            }
         }
 
         setStatus(AgentProcessStatusCode.KILLED)
@@ -360,6 +386,11 @@ abstract class AbstractAgentProcess(
         while (status == AgentProcessStatusCode.RUNNING) {
             val earlyTermination = identifyEarlyTermination()
             if (earlyTermination != null) {
+                // Apply the same protection for custom repositories as in immediate termination.
+                if (!processOptions.ephemeral) {
+                    platformServices.agentProcessRepository.update(this)
+                }
+                processContext.onProcessEvent(AgentProcessTerminatedEvent(this))
                 return this
             }
             tick()
@@ -374,11 +405,11 @@ abstract class AbstractAgentProcess(
             }
 
             AgentProcessStatusCode.COMPLETED -> {
-                platformServices.eventListener.onProcessEvent(AgentProcessCompletedEvent(this))
+                processContext.onProcessEvent(AgentProcessCompletedEvent(this))
             }
 
             AgentProcessStatusCode.FAILED -> {
-                platformServices.eventListener.onProcessEvent(AgentProcessFailedEvent(this))
+                processContext.onProcessEvent(AgentProcessFailedEvent(this))
             }
 
             AgentProcessStatusCode.TERMINATED, AgentProcessStatusCode.KILLED -> {
@@ -386,16 +417,16 @@ abstract class AbstractAgentProcess(
             }
 
             AgentProcessStatusCode.WAITING -> {
-                platformServices.eventListener.onProcessEvent(AgentProcessWaitingEvent(this))
+                processContext.onProcessEvent(AgentProcessWaitingEvent(this))
             }
 
             AgentProcessStatusCode.PAUSED -> {
-                platformServices.eventListener.onProcessEvent(AgentProcessPausedEvent(this))
+                processContext.onProcessEvent(AgentProcessPausedEvent(this))
                 handleStuck(agent)
             }
 
             AgentProcessStatusCode.STUCK -> {
-                platformServices.eventListener.onProcessEvent(AgentProcessStuckEvent(this))
+                processContext.onProcessEvent(AgentProcessStuckEvent(this))
                 handleStuck(agent)
             }
         }
@@ -419,7 +450,7 @@ abstract class AbstractAgentProcess(
             )
             _failureInfo = signalTermination
             setStatus(AgentProcessStatusCode.TERMINATED)
-            platformServices.eventListener.onProcessEvent(signalTermination)
+            processContext.onProcessEvent(signalTermination)
             return signalTermination
         }
 
@@ -443,7 +474,7 @@ abstract class AbstractAgentProcess(
             )
             _failureInfo = earlyTermination
             setStatus(AgentProcessStatusCode.TERMINATED)
-            platformServices.eventListener.onProcessEvent(earlyTermination)
+            processContext.onProcessEvent(earlyTermination)
             return earlyTermination
         }
         return null
@@ -469,7 +500,7 @@ abstract class AbstractAgentProcess(
             return
         }
         val result = stuckHandler.handleStuck(this)
-        platformServices.eventListener.onProcessEvent(result)
+        processContext.onProcessEvent(result)
         when (result.code) {
             StuckHandlingResultCode.REPLAN -> {
                 if (finished) {
@@ -495,7 +526,7 @@ abstract class AbstractAgentProcess(
 
         val worldState = worldStateDeterminer.determineWorldState()
         _lastWorldState = worldState
-        platformServices.eventListener.onProcessEvent(
+        processContext.onProcessEvent(
             AgentProcessReadyToPlanEvent(
                 agentProcess = this,
                 worldState = worldState,
@@ -509,9 +540,17 @@ abstract class AbstractAgentProcess(
         )
 
         // Let subclasses handle the planning and execution
+        val previousStatus = status
         return formulateAndExecutePlan(worldState)
             .apply {
                 platformServices.agentProcessRepository.update(this)
+                // Publish after persistence, and only when this tick changed the process to TERMINATED.
+                // This guard does not suppress the separate EarlyTermination event.
+                if (previousStatus != AgentProcessStatusCode.TERMINATED &&
+                    status == AgentProcessStatusCode.TERMINATED
+                ) {
+                    processContext.onProcessEvent(AgentProcessTerminatedEvent(this))
+                }
             }
     }
 
@@ -557,7 +596,7 @@ abstract class AbstractAgentProcess(
             agentProcess = this,
             action = action,
         )
-        platformServices.eventListener.onProcessEvent(actionExecutionStartEvent)
+        processContext.onProcessEvent(actionExecutionStartEvent)
         val actionExecutionSchedule = platformServices.operationScheduler.scheduleAction(actionExecutionStartEvent)
         when (actionExecutionSchedule) {
             is ProntoActionExecutionSchedule -> {
@@ -571,10 +610,9 @@ abstract class AbstractAgentProcess(
                     Thread.sleep(actionExecutionSchedule.delay.toMillis())
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    _status.set(AgentProcessStatusCode.TERMINATED)
                     return ActionStatus(
                         runningTime = Duration.between(actionExecutionStartEvent.timestamp, Instant.now()),
-                        status = ActionStatusCode.FAILED,
+                        status = ActionStatusCode.AGENT_TERMINATED,
                     )
                 }
                 logger.debug("Process {} delayed action {}: done", id, action.name)
@@ -643,7 +681,7 @@ abstract class AbstractAgentProcess(
             blackboard.setCondition(Rerun.hasRunCondition(action), true)
         }
 
-        platformServices.eventListener.onProcessEvent(
+        processContext.onProcessEvent(
             actionExecutionStartEvent.resultEvent(
                 actionStatus = actionStatus,
             )

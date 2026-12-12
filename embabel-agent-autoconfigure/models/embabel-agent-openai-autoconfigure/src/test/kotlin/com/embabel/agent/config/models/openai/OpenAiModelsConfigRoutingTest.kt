@@ -15,8 +15,13 @@
  */
 package com.embabel.agent.config.models.openai
 
+import com.embabel.agent.api.models.OpenAiModels
 import com.embabel.agent.openai.Gpt5ChatOptionsConverter
+import com.embabel.agent.openai.OpenAiClientTimeouts
+import com.embabel.agent.openai.OpenAiReasoningEffortOptionsConverter
 import com.embabel.agent.openai.StandardOpenAiOptionsConverter
+import com.embabel.agent.openai.withOpenAiReasoningEffort
+import com.embabel.common.ai.model.LlmOptions
 import com.embabel.agent.spi.support.springai.SpringAiLlmService
 import com.embabel.common.ai.model.LlmOptionsProperties
 import com.embabel.common.util.ObjectProviders
@@ -27,6 +32,7 @@ import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.springframework.ai.openai.OpenAiChatModel
+import org.springframework.ai.openai.OpenAiChatOptions
 import org.springframework.beans.factory.config.ConfigurableBeanFactory
 import org.springframework.core.io.ByteArrayResource
 import org.springframework.core.io.ResourceLoader
@@ -73,6 +79,43 @@ class OpenAiModelsConfigRoutingTest {
         )
     }
 
+    @Test
+    fun `a model transport can be overridden for application compatibility`() {
+        val properties = OpenAiProperties().apply {
+            apiFormatOverrides = mapOf(OpenAiModels.GPT_5_PRO to OpenAiApiFormat.CHAT_COMPLETIONS)
+        }
+
+        assertInstanceOf(
+            OpenAiChatModel::class.java,
+            registeredLlms(properties = properties)["proModel"]?.chatModel,
+            "An application must be able to retain streaming when a model supports both transports",
+        )
+    }
+
+    /** Issue 2260: a cache rate set in the YAML entry must survive registration, not fall back to the input rate. */
+    @Test
+    fun `a registered model bills cache reads and writes at the rates its entry sets`() {
+        val pricing = registeredLlms(
+            inMemoryLoader(
+                """
+                models:
+                  - name: cachedModel
+                    model_id: gpt-6.2-astra
+                    pricing_model:
+                      usd_per1m_input_tokens: 8.00
+                      usd_per1m_output_tokens: 40.00
+                      usd_per1m_cache_read_input_tokens: 0.40
+                      usd_per1m_cache_write_input_tokens: 10.00
+                      usd_per1m_cache_write_long_input_tokens: 15.00
+                """.trimIndent()
+            )
+        ).getValue("cachedModel").pricingModel!!
+
+        assertEquals(0.40 / 1_000_000, pricing.usdPerCacheReadInputToken(), 1e-15)
+        assertEquals(10.00 / 1_000_000, pricing.usdPerCacheWriteInputToken(), 1e-15)
+        assertEquals(15.00 / 1_000_000, pricing.usdPerCacheWriteLongInputToken(), 1e-15)
+    }
+
     /**
      * The transport switch sits next to the converter switch in `createOpenAiLlm`, and both read
      * the same model definition. Keeping this assertion alongside the transport one pins that
@@ -82,8 +125,26 @@ class OpenAiModelsConfigRoutingTest {
     fun `special handling still selects the options converter independently of transport`() {
         val llms = registeredLlms()
 
-        assertEquals(Gpt5ChatOptionsConverter, llms["proModel"]?.optionsConverter)
-        assertEquals(StandardOpenAiOptionsConverter, llms["chatModel"]?.optionsConverter)
+        // Every model's converter is wrapped to carry the per-call timeout, here the unconfigured default.
+        val timeouts = OpenAiClientTimeouts.DEFAULT
+        assertEquals(
+            timeouts.optionsConverter(OpenAiReasoningEffortOptionsConverter(Gpt5ChatOptionsConverter)),
+            llms["proModel"]?.optionsConverter,
+        )
+        assertEquals(
+            timeouts.optionsConverter(OpenAiReasoningEffortOptionsConverter(StandardOpenAiOptionsConverter)),
+            llms["chatModel"]?.optionsConverter,
+        )
+    }
+
+    @Test
+    fun `OpenAI models forward a configured reasoning effort`() {
+        val options = LlmOptions().withOpenAiReasoningEffort("low")
+
+        registeredLlms().values.forEach { llm ->
+            val converted = llm.optionsConverter.convertOptions(options, llm.name) as OpenAiChatOptions
+            assertEquals("low", converted.reasoningEffort, llm.name)
+        }
     }
 
     @Test
@@ -112,6 +173,36 @@ class OpenAiModelsConfigRoutingTest {
             assertEquals(declared.toSet(), shipped.keys)
         }
 
+        /**
+         * Input, cache read and cache write rates typed from developers.openai.com/api/docs/models/<model-id>,
+         * 2026-12-10, per 1M tokens. A null write means the page lists none, so writes bill at input.
+         */
+        @Test
+        fun `GPT-6 and GPT-5-6 models bill cache tokens at the published rates`() {
+            data class Rates(val input: Double, val read: Double, val write: Double?)
+            val published = mapOf(
+                "gpt6astra" to Rates(10.0, 1.0, 12.5),
+                "gpt6sol" to Rates(2.0, 0.2, 2.5),
+                "gpt6luna" to Rates(0.10, 0.01, 0.125),
+                "gpt61sol" to Rates(2.0, 0.1, 2.5),
+                "gpt61terra" to Rates(1.0, 0.05, 1.25),
+                "gpt62astra" to Rates(8.0, 0.4, 10.0),
+                "gpt62sol" to Rates(2.0, 0.1, 2.5),
+                "gpt56sol" to Rates(5.0, 0.5, 6.25),
+                "gpt56terra" to Rates(2.0, 0.2, null),
+                "gpt56luna" to Rates(0.20, 0.02, null),
+            )
+            published.forEach { (name, rates) ->
+                val pricing = shipped.getValue(name).pricingModel!!
+                assertEquals(rates.input / 1_000_000, pricing.usdPerInputToken(), 1e-15, "$name input")
+                assertEquals(rates.read / 1_000_000, pricing.usdPerCacheReadInputToken(), 1e-15, "$name read")
+                assertEquals(
+                    (rates.write ?: rates.input) / 1_000_000,
+                    pricing.usdPerCacheWriteInputToken(), 1e-15, "$name write",
+                )
+            }
+        }
+
         @Test
         fun `the pro tier is wired onto the Responses adapter`() {
             assertInstanceOf(
@@ -125,6 +216,7 @@ class OpenAiModelsConfigRoutingTest {
     /** Runs the real bean-registration path and returns the LLM services it registered. */
     private fun registeredLlms(
         modelLoader: OpenAiModelLoader = inMemoryLoader(catalog),
+        properties: OpenAiProperties = OpenAiProperties(),
     ): Map<String, SpringAiLlmService> {
         val registered = mutableMapOf<String, Any>()
         val beanFactory = mockk<ConfigurableBeanFactory>()
@@ -139,7 +231,7 @@ class OpenAiModelsConfigRoutingTest {
             envEmbeddingsPath = null,
             observationRegistry = ObjectProviders.empty(),
             restClientBuilder = ObjectProviders.empty(),
-            properties = OpenAiProperties(),
+            properties = properties,
             llmOptionsProperties = LlmOptionsProperties(),
             configurableBeanFactory = beanFactory,
             modelLoader = modelLoader,

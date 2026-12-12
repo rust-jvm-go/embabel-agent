@@ -192,11 +192,8 @@ interface AgentProcess : Blackboard, Timestamped, Timed, OperationStatus<AgentPr
      * See [usage] for the LLM usage aggregate across the entire process subtree,
      * and [totalUsage] for the usage including embeddings.
      */
-    fun ownUsage(): Usage {
-        val promptTokens = llmInvocations.sumOf { it.usage.promptTokens ?: 0 }
-        val completionTokens = llmInvocations.sumOf { it.usage.completionTokens ?: 0 }
-        return Usage(promptTokens, completionTokens, null)
-    }
+    fun ownUsage(): Usage =
+        llmInvocations.fold(Usage(0, 0, null)) { total, invocation -> total + invocation.usage }
 
     /**
      * Distinct LLMs used by this process's own invocations, excluding any child processes.
@@ -211,6 +208,9 @@ interface AgentProcess : Blackboard, Timestamped, Timed, OperationStatus<AgentPr
      * Use this when you want the full cost of the process; use [cost] for LLM-only.
      */
     fun totalCost(): Double = cost() + embeddingCost()
+
+    /** Names of invoked models without a price, whose calls [totalCost] counts as $0. */
+    fun unpricedModels(): Set<String> = unpricedLlmModels() + unpricedEmbeddingModels()
 
     /**
      * Total token usage combining LLM and embedding invocations, including any
@@ -236,7 +236,7 @@ interface AgentProcess : Blackboard, Timestamped, Timed, OperationStatus<AgentPr
     fun totalCostInfoString(verbose: Boolean): String {
         val llmInfo = costInfoString(verbose)
         val embeddingInfo = embeddingCostInfoString(verbose)
-        val totalLine = "Total cost: $${"%.4f".format(totalCost())}"
+        val totalLine = "Total cost: $${totalInvocationCost().format()}"
         return if (verbose)
             "$llmInfo$embeddingInfo$totalLine\n"
         else

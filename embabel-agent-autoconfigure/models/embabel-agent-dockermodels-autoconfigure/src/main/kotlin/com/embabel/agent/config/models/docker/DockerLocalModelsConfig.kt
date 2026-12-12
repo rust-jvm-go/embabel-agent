@@ -17,7 +17,9 @@ package com.embabel.agent.config.models.docker
 
 import com.embabel.agent.api.models.DockerLocalModels.Companion.PROVIDER
 import com.embabel.agent.config.models.docker.DockerRetryProperties.Companion.PREFIX
+import com.embabel.agent.openai.OpenAiReasoningEffortOptionsConverter
 import com.embabel.agent.openai.OpenAiChatOptionsConverter
+import com.embabel.agent.openai.OpenAiCompatibleClientProperties
 import com.embabel.agent.spi.common.RetryProperties
 import com.embabel.agent.spi.support.springai.SpringAiLlmService
 import com.embabel.common.ai.autoconfig.ProviderInitialization
@@ -34,15 +36,15 @@ import com.embabel.common.ai.model.local.LocalModelRoleResolver
 import com.embabel.common.ai.model.local.LocalModelSource
 import com.embabel.common.util.ExcludeFromJacocoGeneratedReport
 import com.openai.client.OpenAIClient
+import com.openai.client.OpenAIClientAsync
 import com.openai.client.okhttp.OpenAIOkHttpClient
+import com.openai.client.okhttp.OpenAIOkHttpClientAsync
 import io.micrometer.observation.ObservationRegistry
 import org.slf4j.LoggerFactory
 import org.springframework.ai.document.MetadataMode
 import org.springframework.ai.model.tool.ToolCallingManager
 import org.springframework.ai.openai.OpenAiChatModel
-import org.springframework.ai.openai.OpenAiChatOptions
 import org.springframework.ai.openai.OpenAiEmbeddingModel
-import org.springframework.ai.openai.OpenAiEmbeddingOptions
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.config.ConfigurableBeanFactory
 import org.springframework.boot.context.properties.ConfigurationProperties
@@ -57,7 +59,7 @@ import java.time.Duration
 
 
 @ConfigurationProperties(prefix = PREFIX)
-class DockerRetryProperties : RetryProperties {
+class DockerRetryProperties : OpenAiCompatibleClientProperties(), RetryProperties {
 
     /**
      *  Maximum number of attempts.
@@ -91,6 +93,11 @@ class DockerConnectionProperties {
      * Base URL for Docker model endpoint
      */
     var baseUrl: String = "http://localhost:12434/engines"
+
+    /**
+     * API version segment appended to [baseUrl] when it doesn't already end in one
+     */
+    var apiVersion: String = "v1"
 }
 
 /**
@@ -116,17 +123,18 @@ class DockerConnectionProperties {
     LocalModelDiscoveryProperties::class,
 )
 class DockerLocalModelsConfig(
-    @Suppress("UNUSED_PARAMETER")
     dockerRetryProperties: DockerRetryProperties,
     private val dockerConnectionProperties: DockerConnectionProperties,
     private val configurableBeanFactory: ConfigurableBeanFactory,
     private val properties: ConfigurableModelProviderProperties,
     private val observationRegistry: ObjectProvider<ObservationRegistry>,
     private val localModelDiscoveryProperties: LocalModelDiscoveryProperties,
-) {
+) : AutoCloseable {
     private val logger = LoggerFactory.getLogger(DockerLocalModelsConfig::class.java)
 
     private val discoveryFailures = DiscoveryFailureReporter(logger)
+
+    private val timeouts = dockerRetryProperties.clientTimeouts()
 
     private companion object {
         /** Connect and read budget for a model listing against a runner on this machine. */
@@ -151,13 +159,41 @@ class DockerLocalModelsConfig(
      * Built lazily on first model creation so a missing endpoint doesn't crash
      * Spring startup (loadModels already swallows the failure).
      */
-    private val openAiClient: OpenAIClient by lazy {
+    private val lazyOpenAiClient = lazy {
         OpenAIOkHttpClient.builder()
-            .baseUrl(dockerConnectionProperties.baseUrl)
+            .baseUrl(dockerApiBaseUrl(dockerConnectionProperties.baseUrl, dockerConnectionProperties.apiVersion))
             // The openai-java SDK rejects null/blank API keys even when the
             // backing server doesn't require auth. Placeholder is fine.
             .apiKey("no-auth")
+            .timeout(timeouts.toSdkTimeout())
             .build()
+    }
+
+    /**
+     * The async counterpart of [openAiClient], for streamed chat. It must be supplied: without it
+     * Spring AI builds one from `OPENAI_API_KEY`, and on a machine with no OpenAI key that throws and
+     * the chat model is never registered.
+     */
+    private val lazyOpenAiClientAsync = lazy {
+        OpenAIOkHttpClientAsync.builder()
+            .baseUrl(dockerApiBaseUrl(dockerConnectionProperties.baseUrl, dockerConnectionProperties.apiVersion))
+            .apiKey("no-auth")
+            .timeout(timeouts.toSdkTimeout())
+            .build()
+    }
+
+    private val openAiClient: OpenAIClient by lazyOpenAiClient
+
+    private val openAiClientAsync: OpenAIClientAsync by lazyOpenAiClientAsync
+
+    /** Close the clients a model was built with. A client that was never built is left unbuilt. */
+    override fun close() {
+        if (lazyOpenAiClient.isInitialized()) closeClient { lazyOpenAiClient.value.close() }
+        if (lazyOpenAiClientAsync.isInitialized()) closeClient { lazyOpenAiClientAsync.value.close() }
+    }
+
+    private fun closeClient(close: () -> Unit) {
+        runCatching(close).onFailure { logger.warn("Could not close a Docker OpenAI client: {}", it.message) }
     }
 
     /**
@@ -177,7 +213,7 @@ class DockerLocalModelsConfig(
     private fun loadModels(): List<Model> =
         try {
             val response = discoveryClient.get()
-                .uri("${dockerConnectionProperties.baseUrl}/v1/models")
+                .uri(dockerModelsUrl(dockerConnectionProperties.baseUrl, dockerConnectionProperties.apiVersion))
                 .accept(MediaType.APPLICATION_JSON)
                 .retrieve()
                 .body<ModelResponse>()
@@ -256,9 +292,7 @@ class DockerLocalModelsConfig(
         val springEmbeddingModel = OpenAiEmbeddingModel.builder()
             .openAiClient(openAiClient)
             .metadataMode(MetadataMode.EMBED)
-            .options(OpenAiEmbeddingOptions.builder()
-                .model(modelId)
-                .build())
+            .options(timeouts.embeddingOptions(modelId).build())
             .observationRegistry(observationRegistry.getIfUnique { ObservationRegistry.NOOP })
             .build()
 
@@ -266,12 +300,14 @@ class DockerLocalModelsConfig(
             name = modelId,
             model = springEmbeddingModel,
             provider = PROVIDER,
+            pricingModel = PricingModel.ALL_YOU_CAN_EAT,
         )
     }
 
     private fun dockerLlmOf(modelId: String): SpringAiLlmService {
         val chatModel = OpenAiChatModel.builder()
             .openAiClient(openAiClient)
+            .openAiClientAsync(openAiClientAsync)
             .observationRegistry(observationRegistry.getIfUnique { ObservationRegistry.NOOP })
             .toolCallingManager(
                 ToolCallingManager.builder()
@@ -279,16 +315,15 @@ class DockerLocalModelsConfig(
                     .build()
             )
             .options(
-                OpenAiChatOptions.builder()
-                    .model(modelId)
-                    .build()
+                timeouts.chatOptions(modelId).build()
             )
             .build()
         return SpringAiLlmService(
             name = modelId,
             chatModel = chatModel,
             provider = PROVIDER,
-            optionsConverter = OpenAiChatOptionsConverter,
+            // Docker Model Runner accepts `reasoning_effort`, so a caller's effort reaches the model.
+            optionsConverter = timeouts.optionsConverter(OpenAiReasoningEffortOptionsConverter(OpenAiChatOptionsConverter)),
             knowledgeCutoffDate = null,
             pricingModel = PricingModel.ALL_YOU_CAN_EAT,
         )

@@ -4,7 +4,7 @@
     <parent>
         <groupId>com.embabel.agent</groupId>
         <artifactId>embabel-agent-parent</artifactId>
-        <version>1.5.3-SNAPSHOT</version>
+        <version>1.5.6-SNAPSHOT</version>
     </parent>
     <artifactId>embabel-agent-starters</artifactId>
     <packaging>pom</packaging>
@@ -20,6 +20,8 @@
     </scm>
     
     <modules>
+        <module>embabel-agent-starter-typesafe</module>
+        <module>embabel-agent-starter-cloudflare</module>
         <module>embabel-agent-starter</module>
         <module>embabel-agent-starter-platform</module>
         <module>embabel-agent-starter-shell</module>
@@ -45,6 +47,7 @@
         <module>embabel-agent-starter-a2a</module>
         <module>embabel-agent-starter-webmvc</module>
         <module>embabel-agent-starter-onnx</module>
+        <module>embabel-agent-starter-jdbc</module>
     </modules>
 
 </project>

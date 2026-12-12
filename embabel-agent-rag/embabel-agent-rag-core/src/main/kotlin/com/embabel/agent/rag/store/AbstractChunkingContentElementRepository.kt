@@ -17,8 +17,11 @@ package com.embabel.agent.rag.store
 
 import com.embabel.agent.rag.ingestion.ChunkTransformer
 import com.embabel.agent.rag.ingestion.ContentChunker
+import com.embabel.agent.rag.model.Chunk
 import com.embabel.agent.rag.model.NavigableDocument
 import com.embabel.agent.rag.model.Retrievable
+import com.embabel.agent.rag.model.SectionPlace
+import com.embabel.common.ai.model.EmbeddingService
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -38,6 +41,10 @@ import org.slf4j.LoggerFactory
  * - [commit]: Commit changes after a write operation
  * - [save]: Persist individual content elements (inherited from [ContentElementRepository])
  *
+ * A subclass that embeds chunks in [onNewRetrievables] must do so through [embedAndPersist].
+ * It persists every chunk, with or without a vector, before throwing [EmbeddingIncompleteException],
+ * so the chunks that did embed are never lost and the caller is always told about the ones that did not.
+ *
  * ## Embedding Support
  *
  * For repositories that require embedding generation, extend
@@ -55,9 +62,12 @@ abstract class AbstractChunkingContentElementRepository(
     protected val logger: Logger = LoggerFactory.getLogger(javaClass)
 
     /**
-     * Will call save on the root and all descendants.
-     * The database only needs to store each descendant and link by id,
-     * rather than otherwise consider the entire structure.
+     * Saves the root and its sections through [saveStructure], and the chunks through [saveChunks]; by
+     * default each element goes to [save] alone. The database only needs to store each descendant and
+     * link by id, rather than otherwise consider the entire structure.
+     *
+     * @throws EmbeddingIncompleteException if some chunks could not be embedded. It is thrown
+     * after the document and all its chunks have been saved and committed.
      */
     final override fun writeAndChunkDocument(root: NavigableDocument): List<String> {
         logger.info(
@@ -77,11 +87,12 @@ abstract class AbstractChunkingContentElementRepository(
             root.id,
             chunks.size,
         )
-        save(root)
-        root.descendants().forEach { save(it) }
-        onNewRetrievables(root.descendants().filterIsInstance<Retrievable>())
-        chunks.forEach { save(it) }
-        onNewRetrievables(chunks)
+        saveStructure(root, root.sectionsInReadingOrder())
+        val descendantsIncomplete = embeddingIncomplete {
+            onNewRetrievables(root.descendants().filterIsInstance<Retrievable>())
+        }
+        saveChunks(chunks)
+        val chunksIncomplete = embeddingIncomplete { onNewRetrievables(chunks) }
         createInternalRelationships(root)
         commit()
         logger.info(
@@ -89,7 +100,128 @@ abstract class AbstractChunkingContentElementRepository(
             root.id,
             chunks.size,
         )
+        combine(descendantsIncomplete, chunksIncomplete)?.let { throw it }
         return chunks.map { it.id }
+    }
+
+    /**
+     * Save [root] and its sections, the first thing [writeAndChunkDocument] stores.
+     *
+     * [sections] is every descendant section in reading order, each with its place
+     * ([SectionPlace.ordinal], [SectionPlace.depth]), so a store that records where a section falls can
+     * write each one once, in a batch, rather than saving it and then saving it again once the tree is
+     * known. The default saves the root and then each section with [save], one at a time, as this class
+     * always has.
+     */
+    protected open fun saveStructure(root: NavigableDocument, sections: List<SectionPlace>) {
+        save(root)
+        root.descendants().forEach { save(it) }
+    }
+
+    /**
+     * Save the document's [chunks], before [onNewRetrievables] is given them. The default saves each
+     * with [save]. A store whose [onNewRetrievables] writes every chunk whole (see [embedAndPersist])
+     * may save them there instead, rather than writing each chunk twice.
+     *
+     * An override that does not save the chunks here must make sure [onNewRetrievables] stores **every**
+     * chunk it is given: those that could not be embedded (without a vector) and all of them when there
+     * is no [EmbeddingService]. [embedAndPersist] does this. A chunk that neither step stores is lost
+     * without any error.
+     */
+    protected open fun saveChunks(chunks: List<Chunk>) {
+        chunks.forEach { save(it) }
+    }
+
+    /**
+     * Embed the chunks with [chunkIds] again and commit, replacing each stored copy.
+     *
+     * Use this with [EmbeddingIncompleteException.missingChunkIds] to complete a write that could not
+     * embed every chunk. Ids with no stored chunk are logged and skipped.
+     *
+     * @return the ids of the chunks that were passed to [onNewRetrievables]
+     * @throws EmbeddingIncompleteException if some chunks still could not be embedded. It is thrown
+     * after the others have been committed.
+     */
+    fun reembedChunks(chunkIds: List<String>): List<String> {
+        val chunks = findAllChunksById(chunkIds).toList()
+        if (chunks.size < chunkIds.size) {
+            val found = chunks.map { it.id }.toSet()
+            logger.warn("No stored chunk to re-embed for ids {}", chunkIds.filterNot { it in found })
+        }
+        val incomplete = embeddingIncomplete { onNewRetrievables(chunks) }
+        commit()
+        incomplete?.let { throw it }
+        return chunks.map { it.id }
+    }
+
+    /**
+     * Embed the chunks among [retrievables] with [embeddingService], pass them to [persist], then
+     * throw [EmbeddingIncompleteException] if any could not be embedded.
+     *
+     * [persist] receives every chunk and a map of chunk id to vector. A chunk missing from the map
+     * could not be embedded and must be stored without a vector. With no [embeddingService], no
+     * chunk is embedded and nothing is thrown.
+     */
+    protected fun embedAndPersist(
+        retrievables: List<Retrievable>,
+        embeddingService: EmbeddingService?,
+        persist: (chunks: List<Chunk>, embeddings: Map<String, FloatArray>) -> Unit,
+    ) {
+        val chunks = retrievables.filterIsInstance<Chunk>()
+        if (chunks.isEmpty()) {
+            logger.debug("No chunks to process in {} retrievables", retrievables.size)
+            return
+        }
+        val result = embeddingService?.let {
+            EmbeddingBatchGenerator.embedInBatches(
+                embeddingService = it,
+                retrievables = chunks,
+                batchSize = chunkerConfig.embeddingBatchSize,
+                logger = logger,
+            )
+        }
+        persist(chunks, result?.embeddings ?: emptyMap())
+        result?.let { failIfEmbeddingsMissing(it) }
+    }
+
+    /**
+     * Throw [EmbeddingIncompleteException] if [result] is missing embeddings.
+     * Call after persisting the chunks, so the ones that embedded are stored.
+     */
+    protected fun failIfEmbeddingsMissing(result: EmbeddingBatchResult) {
+        if (result.isComplete) return
+        throw EmbeddingIncompleteException(
+            missingChunkIds = result.missingChunkIds,
+            embeddedCount = result.embeddings.size,
+            cause = requireNotNull(result.cause) { "missing embeddings must carry the failure that caused them" },
+        )
+    }
+
+    /**
+     * Run [block], returning rather than throwing an [EmbeddingIncompleteException],
+     * so the rest of the document is still written and committed before the caller is told.
+     */
+    private fun embeddingIncomplete(block: () -> Unit): EmbeddingIncompleteException? = try {
+        block()
+        null
+    } catch (e: EmbeddingIncompleteException) {
+        e
+    }
+
+    /**
+     * One exception covering both, or whichever is not null, or null when both are.
+     */
+    private fun combine(
+        first: EmbeddingIncompleteException?,
+        second: EmbeddingIncompleteException?,
+    ): EmbeddingIncompleteException? = when {
+        first == null -> second
+        second == null -> first
+        else -> EmbeddingIncompleteException(
+            missingChunkIds = first.missingChunkIds + second.missingChunkIds,
+            embeddedCount = first.embeddedCount + second.embeddedCount,
+            cause = requireNotNull(first.cause),
+        ).apply { addSuppressed(second) }
     }
 
     /**

@@ -16,6 +16,12 @@
 package com.embabel.agent.config.models.lmstudio
 
 import com.embabel.agent.api.models.LmStudioModels
+import com.embabel.agent.openai.OpenAiClientTimeouts
+import com.embabel.agent.openai.withOpenAiReasoningEffort
+import com.embabel.agent.spi.support.springai.SpringAiLlmService
+import com.embabel.common.ai.model.LlmOptions
+import com.embabel.common.ai.model.PricingModel
+import org.springframework.ai.openai.OpenAiChatOptions
 import com.embabel.common.ai.model.ConfigurableModelProviderProperties
 import com.embabel.common.ai.model.local.LocalModelDiscoveryProperties
 import com.embabel.common.ai.model.local.LocalModelKind
@@ -59,6 +65,7 @@ class LmStudioModelsConfigTest {
         // Mock basic dependencies
         every { mockLmStudioProperties.baseUrl } returns "http://127.0.0.1:1234"
         every { mockLmStudioProperties.apiKey } returns null
+        every { mockLmStudioProperties.clientTimeouts() } returns OpenAiClientTimeouts.DEFAULT
         every { mockLmStudioProperties.retryTemplate(any()) } returns mockk(relaxed = true)
         every { mockBeanFactory.registerSingleton(any(), any()) } just Runs
         every { mockObservationRegistry.getIfUnique(any()) } returns ObservationRegistry.NOOP
@@ -159,6 +166,14 @@ class LmStudioModelsConfigTest {
         }
 
         @Test
+        fun `an LM Studio chat model forwards a configured reasoning effort`() {
+            val llm = servingBoth().lmStudioLocalModelCatalog().llmNamed("qwen3") as SpringAiLlmService
+            val options = LlmOptions().withOpenAiReasoningEffort("none")
+
+            assertEquals("none", (llm.optionsConverter.convertOptions(options, "qwen3") as OpenAiChatOptions).reasoningEffort)
+        }
+
+        @Test
         fun `a model loaded after boot resolves to a service by name`() {
             val catalog = servingBoth().lmStudioLocalModelCatalog()
 
@@ -169,6 +184,14 @@ class LmStudioModelsConfigTest {
             val embedding = catalog.embeddingNamed("nomic-embed-text")
             assertNotNull(embedding)
             assertEquals("nomic-embed-text", embedding.name)
+        }
+
+        /** Local embeddings cost nothing; without a price, a run under a set cost limit would stop. */
+        @Test
+        fun `an LM Studio embedding model is priced as free`() {
+            val embedding = servingBoth().lmStudioLocalModelCatalog().embeddingNamed("nomic-embed-text")
+
+            assertSame(PricingModel.ALL_YOU_CAN_EAT, embedding?.pricingModel)
         }
 
         /**
